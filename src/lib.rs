@@ -2,6 +2,9 @@
 
 use crate::reg::{AL_CONTROL, AL_STATUS, AL_STATUS_CODE};
 
+const SM_OUTPUTS: u16 = 2;
+const SM_INPUTS: u16 = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Init,
@@ -39,6 +42,25 @@ pub trait Esc {
     async fn write(&mut self, addr: u16, data: &[u8]) -> Result<(), Self::Error>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncManager {
+    pub start: u16,
+    pub len: u16,
+    pub enabled: bool,
+}
+
+impl SyncManager {
+    pub fn from_bytes(raw: [u8; 8]) -> Self {
+        let start = u16::from_le_bytes([raw[0], raw[1]]);
+        let len = u16::from_le_bytes([raw[2], raw[3]]);
+        let enabled = raw[6] & 0x01 == 0x01;
+        SyncManager {
+            start,
+            len,
+            enabled,
+        }
+    }
+}
 pub struct SubDevice<E> {
     esc: E,
     state: State,
@@ -89,6 +111,13 @@ impl<E: Esc> SubDevice<E> {
         let status = self.state.to_raw() | 0x10;
         self.esc.write(AL_STATUS, &[status, 0]).await?;
         Ok(())
+    }
+
+    async fn read_sm(&mut self, n: u16) -> Result<SyncManager, E::Error> {
+        let mut buf = [0u8; 8];
+        let addr = 0x0800 + 8 * n;
+        self.esc.read(addr, &mut buf).await?;
+        Ok(SyncManager::from_bytes(buf))
     }
 
     pub async fn run(&mut self) -> Result<(), E::Error> {
@@ -234,5 +263,47 @@ mod tests {
         assert_eq!(dev.state, State::SafeOp);
         assert_eq!(dev.esc.mem[0x0130], 0x04);
         assert_eq!(dev.esc.mem[0x0134], 0x00); // reason cleared
+    }
+
+    #[test]
+    fn decodes_sync_manager() {
+        let raw = [0x00, 0x11, 0x04, 0x00, 0x64, 0x00, 0x01, 0x00];
+        assert_eq!(
+            SyncManager::from_bytes(raw),
+            SyncManager {
+                start: 0x1100,
+                len: 4,
+                enabled: true
+            }
+        );
+    }
+
+    #[test]
+    fn reads_sync_managers() {
+        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        dev.esc.mem[0x0810..0x0818]
+            .copy_from_slice(&[0x00, 0x11, 0x04, 0x00, 0x64, 0x00, 0x01, 0x00]);
+        dev.esc.mem[0x0818..0x0820]
+            .copy_from_slice(&[0x00, 0x14, 0x06, 0x00, 0x20, 0x00, 0x01, 0x00]);
+
+        let outputs = block_on(dev.read_sm(SM_OUTPUTS)).unwrap();
+        let inputs = block_on(dev.read_sm(SM_INPUTS)).unwrap();
+
+        assert_eq!(
+            outputs,
+            SyncManager {
+                start: 0x1100,
+                len: 4,
+                enabled: true
+            }
+        );
+        assert_eq!(
+            inputs,
+            SyncManager {
+                start: 0x1400,
+                len: 6,
+                enabled: true
+            }
+        );
     }
 }
