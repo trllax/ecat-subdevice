@@ -23,7 +23,6 @@ mod reg {
     pub const AL_STATUS_CODE: u16 = 0x0134;
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownState(pub u8);
 
@@ -43,18 +42,24 @@ pub trait Esc {
 pub struct SubDevice<E> {
     esc: E,
     state: State,
+    error: bool,
 }
 impl<E: Esc> SubDevice<E> {
     pub fn new(esc: E) -> Self {
         Self {
             esc,
             state: State::Init,
+            error: false,
         }
     }
 
     pub async fn step(&mut self) -> Result<(), E::Error> {
         let mut buf = [0u8; 2];
         self.esc.read(AL_CONTROL, &mut buf).await?;
+        let ack = buf[0] & 0x10 != 0;
+        if self.error && !ack {
+            return Ok(());
+        }
 
         let requested = match State::from_raw(buf[0]) {
             Ok(state) => state,
@@ -64,6 +69,8 @@ impl<E: Esc> SubDevice<E> {
         match self.state.transition(requested) {
             Ok(next) => {
                 self.state = next;
+                self.error = false;
+                self.esc.write(AL_STATUS_CODE, &[0u8]).await?;
                 self.esc.write(AL_STATUS, &[next.to_raw(), 0]).await?;
             }
             Err(_) => {
@@ -75,7 +82,10 @@ impl<E: Esc> SubDevice<E> {
     }
 
     async fn refuse(&mut self, code: AlStatusCode) -> Result<(), E::Error> {
-        self.esc.write(AL_STATUS_CODE, &(code as u16).to_le_bytes()).await?;
+        self.error = true;
+        self.esc
+            .write(AL_STATUS_CODE, &(code as u16).to_le_bytes())
+            .await?;
         let status = self.state.to_raw() | 0x10;
         self.esc.write(AL_STATUS, &[status, 0]).await?;
         Ok(())
@@ -204,5 +214,25 @@ mod tests {
         assert_eq!(dev.state, State::Init);
         assert_eq!(dev.esc.mem[0x0130], 0x11); // Init + error flag
         assert_eq!(dev.esc.mem[0x0134], 0x12); // unknown state
+    }
+
+    #[test]
+    fn waits_for_error_ack() {
+        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        dev.state = State::PreOp;
+
+        dev.esc.mem[0x0120] = 0x08; // skips Safe-Op: refused
+        block_on(dev.step()).unwrap();
+        assert_eq!(dev.esc.mem[0x0130], 0x12);
+
+        dev.esc.mem[0x0120] = 0x04; // legal move, but no acknowledge
+        block_on(dev.step()).unwrap();
+        assert_eq!(dev.state, State::PreOp);
+
+        dev.esc.mem[0x0120] = 0x14; // same move, with acknowledge
+        block_on(dev.step()).unwrap();
+        assert_eq!(dev.state, State::SafeOp);
+        assert_eq!(dev.esc.mem[0x0130], 0x04);
+        assert_eq!(dev.esc.mem[0x0134], 0x00); // reason cleared
     }
 }
