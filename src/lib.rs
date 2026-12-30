@@ -42,7 +42,7 @@ impl<E: Esc> SubDevice<E> {
 
         let requested = match State::from_raw(buf[0]) {
             Ok(state) => state,
-            Err(_) => return Ok(()),
+            Err(_) => return self.refuse(0x0012).await,
         };
 
         match self.state.transition(requested) {
@@ -50,9 +50,18 @@ impl<E: Esc> SubDevice<E> {
                 self.state = next;
                 self.esc.write(0x0130, &[next.to_raw(), 0]).await?;
             }
-            Err(_) => {}
+            Err(_) => {
+                self.refuse(0x011).await?;
+            }
         }
 
+        Ok(())
+    }
+
+    async fn refuse(&mut self, code: u16) -> Result<(), E::Error> {
+        self.esc.write(0x0134, &code.to_le_bytes()).await;
+        let status = self.state.to_raw() | 0x10;
+        self.esc.write(0x0130, &[status, 0]).await?;
         Ok(())
     }
 
@@ -154,5 +163,30 @@ mod tests {
 
         assert_eq!(dev.state, State::PreOp);
         assert_eq!(dev.esc.mem[0x0130], 0x02); // we answered
+    }
+
+    #[test]
+    fn refuses_to_skip_safeop() {
+        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        dev.state = State::PreOp;
+        dev.esc.mem[0x0120] = 0x08; // master asks for Op
+
+        block_on(dev.step()).unwrap();
+
+        assert_eq!(dev.state, State::PreOp); // we didn't move
+        assert_eq!(dev.esc.mem[0x0130], 0x12); // Pre-Op + error flag
+        assert_eq!(dev.esc.mem[0x0134], 0x11); // why
+    }
+
+    #[test]
+    fn refuses_unknown_state() {
+        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        dev.esc.mem[0x0120] = 0x07; // not a real state
+
+        block_on(dev.step()).unwrap();
+
+        assert_eq!(dev.state, State::Init);
+        assert_eq!(dev.esc.mem[0x0130], 0x11); // Init + error flag
+        assert_eq!(dev.esc.mem[0x0134], 0x12); // unknown state
     }
 }
