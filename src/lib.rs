@@ -1,5 +1,7 @@
 #![no_std]
 
+use crate::reg::{AL_CONTROL, AL_STATUS, AL_STATUS_CODE};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Init,
@@ -7,6 +9,20 @@ pub enum State {
     SafeOp,
     Op,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum AlStatusCode {
+    InvalidStateChange = 0x0011,
+    UnknownState = 0x0012,
+}
+
+mod reg {
+    pub const AL_CONTROL: u16 = 0x0120;
+    pub const AL_STATUS: u16 = 0x0130;
+    pub const AL_STATUS_CODE: u16 = 0x0134;
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownState(pub u8);
@@ -38,30 +54,30 @@ impl<E: Esc> SubDevice<E> {
 
     pub async fn step(&mut self) -> Result<(), E::Error> {
         let mut buf = [0u8; 2];
-        self.esc.read(0x0120, &mut buf).await?;
+        self.esc.read(AL_CONTROL, &mut buf).await?;
 
         let requested = match State::from_raw(buf[0]) {
             Ok(state) => state,
-            Err(_) => return self.refuse(0x0012).await,
+            Err(_) => return self.refuse(AlStatusCode::UnknownState).await,
         };
 
         match self.state.transition(requested) {
             Ok(next) => {
                 self.state = next;
-                self.esc.write(0x0130, &[next.to_raw(), 0]).await?;
+                self.esc.write(AL_STATUS, &[next.to_raw(), 0]).await?;
             }
             Err(_) => {
-                self.refuse(0x011).await?;
+                self.refuse(AlStatusCode::InvalidStateChange).await?;
             }
         }
 
         Ok(())
     }
 
-    async fn refuse(&mut self, code: u16) -> Result<(), E::Error> {
-        self.esc.write(0x0134, &code.to_le_bytes()).await;
+    async fn refuse(&mut self, code: AlStatusCode) -> Result<(), E::Error> {
+        self.esc.write(AL_STATUS_CODE, &(code as u16).to_le_bytes()).await?;
         let status = self.state.to_raw() | 0x10;
-        self.esc.write(0x0130, &[status, 0]).await?;
+        self.esc.write(AL_STATUS, &[status, 0]).await?;
         Ok(())
     }
 
