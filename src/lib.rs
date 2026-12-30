@@ -1,6 +1,9 @@
 #![no_std]
 
-use crate::reg::{AL_CONTROL, AL_STATUS, AL_STATUS_CODE};
+use crate::{
+    AlStatusCode::{InvalidInputConfig, InvalidOutputConfig},
+    reg::{AL_CONTROL, AL_STATUS, AL_STATUS_CODE},
+};
 
 const SM_OUTPUTS: u16 = 2;
 const SM_INPUTS: u16 = 3;
@@ -18,6 +21,8 @@ pub enum State {
 pub enum AlStatusCode {
     InvalidStateChange = 0x0011,
     UnknownState = 0x0012,
+    InvalidOutputConfig = 0x001D,
+    InvalidInputConfig = 0x001E,
 }
 
 mod reg {
@@ -65,13 +70,17 @@ pub struct SubDevice<E> {
     esc: E,
     state: State,
     error: bool,
+    output_len: u16, // bytes we receive from the master
+    input_len: u16,  // bytes we send to the master
 }
 impl<E: Esc> SubDevice<E> {
-    pub fn new(esc: E) -> Self {
+    pub fn new(esc: E, output_len: u16, input_len: u16) -> Self {
         Self {
             esc,
             state: State::Init,
             error: false,
+            output_len,
+            input_len,
         }
     }
 
@@ -90,6 +99,16 @@ impl<E: Esc> SubDevice<E> {
 
         match self.state.transition(requested) {
             Ok(next) => {
+                if self.state == State::PreOp && next == State::SafeOp {
+                    let outputs = self.read_sm(SM_OUTPUTS).await?;
+                    if !outputs.enabled || outputs.len != self.output_len {
+                        return self.refuse(InvalidOutputConfig).await;
+                    }
+                    let inputs = self.read_sm(SM_INPUTS).await?;
+                    if !inputs.enabled || inputs.len != self.input_len {
+                        return self.refuse(InvalidInputConfig).await;
+                    }
+                }
                 self.state = next;
                 self.error = false;
                 self.esc.write(AL_STATUS_CODE, &[0u8]).await?;
@@ -162,6 +181,35 @@ mod tests {
     use super::*;
     use embassy_futures::block_on;
 
+    struct FakeEsc {
+        mem: [u8; 0x2000],
+    }
+
+    impl Esc for FakeEsc {
+        type Error = core::convert::Infallible; // "this can't fail"
+
+        async fn read(&mut self, addr: u16, buf: &mut [u8]) -> Result<(), Self::Error> {
+            let start = addr as usize;
+            buf.copy_from_slice(&self.mem[start..start + buf.len()]);
+            Ok(())
+        }
+
+        async fn write(&mut self, addr: u16, data: &[u8]) -> Result<(), Self::Error> {
+            let start = addr as usize;
+            self.mem[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn fake_device() -> SubDevice<FakeEsc> {
+        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] }, 4, 6);
+        dev.esc.mem[0x0810..0x0818]
+            .copy_from_slice(&[0x00, 0x11, 0x04, 0x00, 0x64, 0x00, 0x01, 0x00]);
+        dev.esc.mem[0x0818..0x0820]
+            .copy_from_slice(&[0x00, 0x14, 0x06, 0x00, 0x20, 0x00, 0x01, 0x00]);
+        dev
+    }
+
     #[test]
     fn decodes_op() {
         assert_eq!(State::from_raw(0x08), Ok(State::Op));
@@ -189,29 +237,9 @@ mod tests {
         assert_eq!(State::transition(State::SafeOp, State::Op), Ok(State::Op));
     }
 
-    struct FakeEsc {
-        mem: [u8; 0x2000],
-    }
-
-    impl Esc for FakeEsc {
-        type Error = core::convert::Infallible; // "this can't fail"
-
-        async fn read(&mut self, addr: u16, buf: &mut [u8]) -> Result<(), Self::Error> {
-            let start = addr as usize;
-            buf.copy_from_slice(&self.mem[start..start + buf.len()]);
-            Ok(())
-        }
-
-        async fn write(&mut self, addr: u16, data: &[u8]) -> Result<(), Self::Error> {
-            let start = addr as usize;
-            self.mem[start..start + data.len()].copy_from_slice(data);
-            Ok(())
-        }
-    }
-
     #[test]
     fn goes_to_preop() {
-        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        let mut dev = fake_device();
         dev.esc.mem[0x0120] = 0x02; // master asks for Pre-Op
 
         block_on(dev.step()).unwrap();
@@ -222,7 +250,7 @@ mod tests {
 
     #[test]
     fn refuses_to_skip_safeop() {
-        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        let mut dev = fake_device();
         dev.state = State::PreOp;
         dev.esc.mem[0x0120] = 0x08; // master asks for Op
 
@@ -235,7 +263,7 @@ mod tests {
 
     #[test]
     fn refuses_unknown_state() {
-        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        let mut dev = fake_device();
         dev.esc.mem[0x0120] = 0x07; // not a real state
 
         block_on(dev.step()).unwrap();
@@ -247,7 +275,7 @@ mod tests {
 
     #[test]
     fn waits_for_error_ack() {
-        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        let mut dev = fake_device();
         dev.state = State::PreOp;
 
         dev.esc.mem[0x0120] = 0x08; // skips Safe-Op: refused
@@ -280,7 +308,7 @@ mod tests {
 
     #[test]
     fn reads_sync_managers() {
-        let mut dev = SubDevice::new(FakeEsc { mem: [0; 0x2000] });
+        let mut dev = fake_device();
         dev.esc.mem[0x0810..0x0818]
             .copy_from_slice(&[0x00, 0x11, 0x04, 0x00, 0x64, 0x00, 0x01, 0x00]);
         dev.esc.mem[0x0818..0x0820]
@@ -305,5 +333,19 @@ mod tests {
                 enabled: true
             }
         );
+    }
+
+    #[test]
+    fn refuses_wrong_output_length() {
+        let mut dev = fake_device();
+        dev.state = State::PreOp;
+        dev.esc.mem[0x0812] = 5; // master thinks outputs are 5 bytes
+        dev.esc.mem[0x0120] = 0x04; // asks for Safe-Op
+
+        block_on(dev.step()).unwrap();
+
+        assert_eq!(dev.state, State::PreOp);
+        assert_eq!(dev.esc.mem[0x0130], 0x12);
+        assert_eq!(dev.esc.mem[0x0134], 0x1D);
     }
 }
