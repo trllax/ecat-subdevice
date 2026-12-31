@@ -66,12 +66,15 @@ impl SyncManager {
         }
     }
 }
+
 pub struct SubDevice<E> {
     esc: E,
     state: State,
     error: bool,
     output_len: u16, // bytes we receive from the master
     input_len: u16,  // bytes we send to the master
+    input_addr: u16,
+    output_addr: u16,
 }
 impl<E: Esc> SubDevice<E> {
     pub fn new(esc: E, output_len: u16, input_len: u16) -> Self {
@@ -81,6 +84,8 @@ impl<E: Esc> SubDevice<E> {
             error: false,
             output_len,
             input_len,
+            input_addr: 0,
+            output_addr: 0,
         }
     }
 
@@ -104,10 +109,12 @@ impl<E: Esc> SubDevice<E> {
                     if !outputs.enabled || outputs.len != self.output_len {
                         return self.refuse(InvalidOutputConfig).await;
                     }
+                    self.output_addr = outputs.start;
                     let inputs = self.read_sm(SM_INPUTS).await?;
                     if !inputs.enabled || inputs.len != self.input_len {
                         return self.refuse(InvalidInputConfig).await;
                     }
+                    self.input_addr = inputs.start;
                 }
                 self.state = next;
                 self.error = false;
@@ -137,6 +144,25 @@ impl<E: Esc> SubDevice<E> {
         let addr = 0x0800 + 8 * n;
         self.esc.read(addr, &mut buf).await?;
         Ok(SyncManager::from_bytes(buf))
+    }
+    pub async fn write_inputs(&mut self, data: &[u8]) -> Result<bool, E::Error> {
+        match self.state {
+            State::Init | State::PreOp => return Ok(false),
+            _ => {
+                self.esc.write(self.input_addr, data).await?;
+                return Ok(true);
+            }
+        }
+    }
+
+    pub async fn read_outputs(&mut self, buf: &mut [u8]) -> Result<bool, E::Error> {
+        match self.state {
+            State::Op => {
+                self.esc.read(self.output_addr, buf).await?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
     }
 
     pub async fn run(&mut self) -> Result<(), E::Error> {
@@ -347,5 +373,42 @@ mod tests {
         assert_eq!(dev.state, State::PreOp);
         assert_eq!(dev.esc.mem[0x0130], 0x12);
         assert_eq!(dev.esc.mem[0x0134], 0x1D);
+    }
+
+    #[test]
+    fn sends_inputs_in_safeop() {
+        let mut dev = fake_device();
+        dev.state = State::PreOp;
+        let reading = [1, 2, 3, 4, 5, 6];
+
+        // too early: nothing should be sent
+        assert_eq!(block_on(dev.write_inputs(&reading)), Ok(false));
+
+        dev.esc.mem[0x0120] = 0x04; // master asks for Safe-Op
+        block_on(dev.step()).unwrap();
+
+        assert_eq!(block_on(dev.write_inputs(&reading)), Ok(true));
+        assert_eq!(dev.esc.mem[0x1400..0x1406], reading);
+    }
+
+    #[test]
+    fn reads_outputs_in_op() {
+        let mut dev = fake_device();
+        dev.state = State::PreOp;
+        dev.esc.mem[0x1100..0x1104].copy_from_slice(&[1, 2, 3, 4]); // master's command
+        let mut buf = [0u8; 4];
+
+        dev.esc.mem[0x0120] = 0x04; // master asks for Safe-Op
+        block_on(dev.step()).unwrap();
+
+        // too early: outputs don't count yet
+        assert_eq!(block_on(dev.read_outputs(&mut buf)), Ok(false));
+        assert_eq!(buf, [0, 0, 0, 0]);
+
+        dev.esc.mem[0x0120] = 0x08; // master asks for Op
+        block_on(dev.step()).unwrap();
+
+        assert_eq!(block_on(dev.read_outputs(&mut buf)), Ok(true));
+        assert_eq!(buf, [1, 2, 3, 4]);
     }
 }
