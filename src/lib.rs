@@ -164,12 +164,6 @@ impl<E: Esc> SubDevice<E> {
             _ => return Ok(false),
         }
     }
-
-    pub async fn run(&mut self) -> Result<(), E::Error> {
-        loop {
-            self.step().await?;
-        }
-    }
 }
 
 impl State {
