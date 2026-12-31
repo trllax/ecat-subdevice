@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod lan9252;
+
 use crate::{
     AlStatusCode::{InvalidInputConfig, InvalidOutputConfig},
     reg::{AL_CONTROL, AL_STATUS, AL_STATUS_CODE},
