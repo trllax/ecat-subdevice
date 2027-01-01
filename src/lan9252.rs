@@ -48,6 +48,14 @@ impl<S: SpiDevice> Lan9252<S> {
         while self.read_u32(ECAT_CSR_CMD).await? & CSR_BUSY != 0 {}
         self.read_u32(ECAT_CSR_DATA).await
     }
+
+    async fn write_csr(&mut self, addr: u16, size: u8, data: u32) -> Result<(), S::Error> {
+        self.write_u32(ECAT_CSR_DATA, data).await?;
+        let request = CSR_BUSY | ((size as u32) << 16) | addr as u32;
+        self.write_u32(ECAT_CSR_CMD, request).await?;
+        while self.read_u32(ECAT_CSR_CMD).await? & CSR_BUSY != 0 {}
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +121,36 @@ mod tests {
         let mut lan = Lan9252::new(spi);
 
         assert_eq!(block_on(lan.read_csr(0x0120, 2)).unwrap(), 0x0002);
+        lan.spi.done();
+    }
+
+    #[test]
+    fn writes_csr_after_waiting() {
+        let spi = Mock::new(&[
+            // the data
+            Transaction::transaction_start(),
+            Transaction::write_vec(vec![0x02, 0x03, 0x00]),
+            Transaction::write_vec(vec![0x02, 0x00, 0x00, 0x00]),
+            Transaction::transaction_end(),
+            // the request
+            Transaction::transaction_start(),
+            Transaction::write_vec(vec![0x02, 0x03, 0x04]),
+            Transaction::write_vec(vec![0x30, 0x01, 0x02, 0x80]),
+            Transaction::transaction_end(),
+            // done yet? no
+            Transaction::transaction_start(),
+            Transaction::write_vec(vec![0x03, 0x03, 0x04]),
+            Transaction::read_vec(vec![0x30, 0x01, 0x02, 0x80]),
+            Transaction::transaction_end(),
+            // yes
+            Transaction::transaction_start(),
+            Transaction::write_vec(vec![0x03, 0x03, 0x04]),
+            Transaction::read_vec(vec![0x30, 0x01, 0x02, 0x00]),
+            Transaction::transaction_end(),
+        ]);
+        let mut lan = Lan9252::new(spi);
+
+        block_on(lan.write_csr(0x0130, 2, 0x0002)).unwrap();
         lan.spi.done();
     }
 }
